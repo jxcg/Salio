@@ -234,6 +234,13 @@ final class SearchModel {
 
     var query = ""
     private(set) var status: Status = .idle
+    // A Nearby reload can be in flight while the previous results are still on screen.
+    enum Refresh: String {
+        case idle = "Results"
+        case updating = "Updating · Previous results"
+        case failed = "Couldn’t update · Previous results"
+    }
+    private(set) var refresh: Refresh = .idle
     private(set) var results: [LivePlace] = []
     private(set) var isNearbyResults = false
     private(set) var searchCount = 0
@@ -256,11 +263,18 @@ final class SearchModel {
     }
 
     private func load(_ request: PlaceRequest) async {
-        guard status != .searching else { return }
         searchCount += 1
-        status = .searching
+        let requestNumber = searchCount
+        if case .nearby = request, status == .results {
+            refresh = .updating
+        } else {
+            refresh = .idle
+            status = .searching
+        }
         do {
             let places = try await searcher.search(request)
+            guard requestNumber == searchCount else { return }
+            refresh = .idle
             if case .nearby(let center, _) = request {
                 isNearbyResults = true
                 results = places.sorted { $0.distance(from: center) < $1.distance(from: center) }
@@ -270,6 +284,11 @@ final class SearchModel {
             }
             status = results.isEmpty ? .empty : .results
         } catch {
+            guard requestNumber == searchCount else { return }
+            if refresh == .updating {
+                refresh = .failed
+                return
+            }
             isNearbyResults = false
             results = []
             status = .failed
@@ -394,6 +413,7 @@ private struct FeedView: View {
                     onReset: {
                         savedKinds = []
                         sessionKinds = nil
+                        if search.isNearbyResults { Task { await reloadNearby() } }
                     },
                     onSetUpAgain: { showsProfile = false }
                 )
@@ -450,7 +470,7 @@ private struct FeedView: View {
                     Button("Refresh nearby", systemImage: "arrow.clockwise") {
                         Task { await locate(initial: false) }
                     }
-                    .disabled(locating || search.status == .searching)
+                    .disabled(locating || search.status == .searching || search.refresh == .updating)
                     .accessibilityIdentifier("refresh-nearby")
                 }
                 if search.status == .results {
@@ -632,7 +652,7 @@ private struct FeedView: View {
             }
         case .results:
             VStack(alignment: .leading, spacing: 10) {
-                Text("Results")
+                Text(search.refresh.rawValue)
                     .font(.caption.weight(.semibold))
                     .textCase(.uppercase)
                     .foregroundStyle(palette.muted)
