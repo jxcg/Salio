@@ -60,6 +60,27 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(model.searchCount, 5)
     }
 
+    func testNearbyLearnsByTimeWithoutChangingTheFilter() async {
+        let places = Array(StubPlaceSearcher.fixedPlaces.prefix(2))
+        let model = SearchModel(searcher: StubPlaceSearcher(results: places))
+        let history = Preferences()
+        let center = places[0].coordinate
+        history.record(opened: "Film", passed: ["Film"], during: .evening)
+        await model.loadNearby(near: center, kinds: [], preferences: history, during: .evening)
+        XCTAssertEqual(model.results, places.reversed())
+        XCTAssertNotNil(model.rankingReasons[places[1].id])
+        await model.loadNearby(near: center, kinds: ["Cafés and bakeries"], preferences: history, during: .evening)
+        XCTAssertEqual(model.results, [places[0]])
+
+        for _ in 0..<2 { history.record(opened: nil, passed: ["Cafés and bakeries"], during: .morning) }
+        await model.loadNearby(near: center, kinds: [], preferences: history, during: .morning)
+        XCTAssertEqual(model.results, places)
+        XCTAssertTrue(model.rankingReasons.isEmpty)
+        history.record(opened: nil, passed: ["Cafés and bakeries"], during: .morning)
+        await model.loadNearby(near: center, kinds: [], preferences: history, during: .morning)
+        XCTAssertEqual(model.results, places.reversed())
+    }
+
     func testSavedInterestsFromBeforeKindsStillWork() {
         XCTAssertEqual(Preferences.kinds(from: ["Food", "Art"]), ["Restaurants", "Cafés and bakeries", "Culture"])
         XCTAssertEqual(Preferences.kinds(from: ["Film", "Outdoors", "Gone"]), ["Film", "Outdoors"])

@@ -7,6 +7,8 @@ final class Preferences {
     var interests: [String] = []
     var budget: String?
     var transport: [String] = []
+    // Only category totals by part of day; never store a place, location, or timestamp.
+    var nearbyScores: [String: Int]?
 
     init() {}
 
@@ -32,6 +34,53 @@ final class Preferences {
     /// What Nearby asks MapKit for; empty means every kind.
     static func categories(for kinds: [String]) -> [MKPointOfInterestCategory] {
         Self.kinds.filter { kinds.contains($0.name) }.flatMap(\.categories)
+    }
+
+    static func kind(of place: LivePlace) -> String? {
+        guard let category = place.category else { return nil }
+        return kinds.first { $0.categories.contains(category) }?.name
+    }
+
+    enum Period: String, CaseIterable {
+        case morning, afternoon, evening, night
+
+        static var current: Self {
+            switch Calendar.current.component(.hour, from: Date()) {
+            case 5..<12: .morning
+            case 12..<17: .afternoon
+            case 17..<22: .evening
+            default: .night
+            }
+        }
+
+        var phrase: String { self == .night ? "at night" : "in the \(rawValue)" }
+    }
+
+    func record(opened: String?, passed: Set<String>, during period: Period) {
+        var scores = nearbyScores ?? [:]
+        func add(_ points: Int, to kind: String) {
+            let key = "\(kind):\(period.rawValue)"
+            scores[key] = min(30, max(-30, (scores[key] ?? 0) + points))
+        }
+        for kind in passed where kind != opened { add(-1, to: kind) }
+        if let opened { add(6, to: opened) }
+        nearbyScores = scores
+    }
+
+    func points(for kind: String, during period: Period) -> Int {
+        let count = nearbyScores?["\(kind):\(period.rawValue)"] ?? 0
+        // A single pass isn't a preference. Three passes begin to affect the order.
+        return count < 0 ? count / 3 : count
+    }
+
+    var learnedPatterns: [String] {
+        Self.kindNames.flatMap { kind in
+            Period.allCases.compactMap { period in
+                let points = points(for: kind, during: period)
+                guard points != 0 else { return nil as String? }
+                return "\(kind) · \(points > 0 ? "chosen" : "passed over") \(period.phrase)"
+            }
+        }
     }
 }
 
@@ -91,6 +140,13 @@ struct ProfileView: View {
                 }
                 .listRowBackground(palette.card)
 
+                if let patterns = saved.first?.learnedPatterns, !patterns.isEmpty {
+                    Section("Learned on this device") {
+                        ForEach(patterns, id: \.self) { Text($0) }
+                    }
+                    .listRowBackground(palette.card)
+                }
+
                 Section("Appearance") {
                     Picker("Theme", selection: $appearance) {
                         ForEach(SalioAppearance.allCases) { option in
@@ -148,7 +204,7 @@ struct ProfileView: View {
                 Button("Cancel", role: .cancel) {}
                 Button("Reset", role: .destructive, action: reset)
             } message: {
-                Text("This clears what you’re looking for, your budget, and travel preferences.")
+                Text("This clears your filters, budget, travel preferences, and what Nearby has learned.")
             }
             .alert("Couldn’t update preferences", isPresented: $showingError) {
                 Button("OK", role: .cancel) {}
