@@ -308,6 +308,8 @@ private struct FeedView: View {
     private let entries = FeedEntry.samples
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openURL) private var openURL
     @AppStorage(SalioAppearance.storageKey) private var appearance: SalioAppearance = .mistGlass
     @State private var selection: Selection?
@@ -327,6 +329,7 @@ private struct FeedView: View {
     @State private var featuredCardRipple = 0
     @State private var mapCardRipple = 0
     @State private var compactFeedWidth: CGFloat?
+    @State private var hasRoomForPair = false
     /// Width from the window's leading edge to the Duo fold, so the inner display splits like an open book.
     @State private var foldOffset: CGFloat?
 
@@ -336,6 +339,11 @@ private struct FeedView: View {
 
     private var activeKinds: [String] {
         sessionKinds ?? savedKinds
+    }
+
+    private var pairsResults: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && verticalSizeClass == .compact && foldOffset == nil
+            && hasRoomForPair && !dynamicTypeSize.isAccessibilitySize
     }
 
     private var selectedSample: FeedEntry? {
@@ -546,12 +554,13 @@ private struct FeedView: View {
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 20)
-            .frame(maxWidth: horizontalSizeClass == .regular ? (compactFeedWidth ?? 382) : .infinity)
+            .frame(maxWidth: horizontalSizeClass == .regular && !pairsResults ? (compactFeedWidth ?? 382) : .infinity)
             .frame(maxWidth: .infinity)
         }
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
+            hasRoomForPair = width >= 600
             if horizontalSizeClass == .compact, width > 0 {
                 compactFeedWidth = width
             }
@@ -643,7 +652,20 @@ private struct FeedView: View {
                 }
 
                 let remaining = Array(search.results.dropFirst())
-                if !remaining.isEmpty {
+                if pairsResults, !remaining.isEmpty {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        ForEach(remaining) { place in
+                            liveRow(place)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .background(palette.card, in: RoundedRectangle(cornerRadius: 16))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 16).strokeBorder(palette.border, lineWidth: 1)
+                                        .allowsHitTesting(false)
+                                }
+                        }
+                    }
+                } else if !remaining.isEmpty {
                     VStack(spacing: 0) {
                         ForEach(Array(remaining.enumerated()), id: \.element.id) { index, place in
                             if index > 0 {
