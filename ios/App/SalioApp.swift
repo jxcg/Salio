@@ -420,9 +420,11 @@ private struct FeedView: View {
         }
     }
 
+    private var showsResultsMap: Bool { showMap && search.status == .results }
+
     private var feedPage: some View {
         Group {
-            if showMap, search.status == .results {
+            if showsResultsMap {
                 placesMap
                     .safeAreaInset(edge: .bottom) {
                         if let place = selectedLive {
@@ -827,13 +829,15 @@ private struct FeedView: View {
     private var placeContext: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                railMap
-                    .frame(height: foldOffset == nil ? 180 : 240)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(palette.border, lineWidth: 1)
-                    )
+                if foldOffset == nil || !showsResultsMap {
+                    railMap
+                        .frame(height: foldOffset == nil ? 180 : 240)
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(palette.border, lineWidth: 1)
+                        )
+                }
 
                 if selectedSample != nil || selectedLive != nil {
                     Group {
