@@ -647,7 +647,7 @@ private struct FeedView: View {
                 AsciiLoader(
                     palette: palette,
                     label: "Finding places",
-                    words: ["Rummaging…", "Moseying…", "Sniffing around…", "Scouting…", "Meandering…", "Foraging…", "Pondering…", "Gallivanting…"]
+                    words: ["Sniffing around…", "Rummaging…", "Moseying…", "Scouting…", "Meandering…", "Foraging…", "Pondering…", "Gallivanting…"]
                 )
             }
         case .results:
@@ -658,7 +658,7 @@ private struct FeedView: View {
                         AsciiLoader(
                             palette: palette,
                             label: search.refresh.rawValue,
-                            words: ["Reshuffling…", "Rummaging…", "Tidying up…", "Rethinking…", "Sniffing around…"]
+                            words: ["Sniffing around…", "Reshuffling…", "Rummaging…", "Tidying up…", "Rethinking…"]
                         )
                     } else {
                         Text(search.refresh.rawValue)
