@@ -141,7 +141,9 @@ struct RefractedReticleSurface: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var isRippling = false
 
-    private static let rippleDuration: TimeInterval = 0.62
+    private static let rippleDuration: TimeInterval = 0.8
+    /// The echo ring sets off this far into the ripple, so the two read as one splash.
+    private static let echoDelay = 0.22
 
     private var allowsRefraction: Bool {
         !reduceMotion && !voiceOver && contrast != .increased
@@ -163,10 +165,27 @@ struct RefractedReticleSurface: View {
                     )
                 } ?? CGPoint(x: size.width * 0.55, y: size.height * 0.48)
                 let strength = active ? Float(sin(t * .pi)) : 0
+                let echo = max(0, t - Self.echoDelay) / (1 - Self.echoDelay)
+                let echoStrength = active ? Float(sin(echo * .pi) * 0.55) : 0
 
                 // Equatable so ripple frames reuse the drawn reticle instead of redrawing it.
-                ReticleCanvas(palette: palette, seed: seed, showsReticle: contrast != .increased)
-                    .equatable()
+                ZStack {
+                    ReticleCanvas(palette: palette, seed: seed, showsReticle: contrast != .increased)
+                        .equatable()
+                    if active {
+                        // A faint tinted wavefront under the glass, so the ripple reads even where the
+                        // reticle is sparse. The shader bends it and splits its colour like the rest.
+                        let radius = eased * maxRadius
+                        Circle()
+                            .stroke(
+                                AngularGradient(colors: [palette.signal, palette.causticWarm, palette.causticCool, palette.signal], center: .center),
+                                lineWidth: 3 + 9 * (1 - t)
+                            )
+                            .opacity(0.35 * (1 - t))
+                            .frame(width: radius * 2, height: radius * 2)
+                            .position(origin)
+                    }
+                }
                     .layerEffect(
                         ShaderLibrary.frostedRefraction(
                             .float2(origin),
@@ -174,10 +193,23 @@ struct RefractedReticleSurface: View {
                             .float(34),
                             .float(strength),
                             .float(2.6),
-                            .float(1)
+                            .float(1.5)
                         ),
                         maxSampleOffset: CGSize(width: 20, height: 20),
                         isEnabled: active
+                    )
+                    // A thinner, fainter ring follows the first, like the second wave of a drop.
+                    .layerEffect(
+                        ShaderLibrary.frostedRefraction(
+                            .float2(origin),
+                            .float(Float((1 - pow(1 - echo, 3)) * maxRadius * 0.75)),
+                            .float(20),
+                            .float(echoStrength),
+                            .float(1.6),
+                            .float(1.5)
+                        ),
+                        maxSampleOffset: CGSize(width: 20, height: 20),
+                        isEnabled: active && echo > 0
                     )
             }
         }
@@ -188,7 +220,7 @@ struct RefractedReticleSurface: View {
             }
             isRippling = true
             do {
-                try await Task.sleep(for: .milliseconds(650))
+                try await Task.sleep(for: .seconds(Self.rippleDuration + 0.03))
                 isRippling = false
             } catch {
                 // Newer ripple or view dismissal cancels the pending stop cleanly.
@@ -330,6 +362,7 @@ struct FrostedGlassCard<Content: View>: View {
 
     @State private var rippleStart: Date?
     @State private var rippleOrigin: CGPoint?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         content()
@@ -359,6 +392,13 @@ struct FrostedGlassCard<Content: View>: View {
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .strokeBorder(palette.border, lineWidth: 1)
             )
+            // The card gives under the tap and springs back as the ripple leaves.
+            .keyframeAnimator(initialValue: 1.0, trigger: rippleStart) { card, scale in
+                card.scaleEffect(reduceMotion ? 1 : scale)
+            } keyframes: { _ in
+                CubicKeyframe(0.97, duration: 0.09)
+                SpringKeyframe(1.0, duration: 0.5, spring: .bouncy)
+            }
     }
 }
 

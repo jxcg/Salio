@@ -65,12 +65,12 @@ Cool London limestone mineral surface warmed by sunlit honey-amber highlights.
 ## 4. Optical Frosted-Glass Refraction
 
 - **Two-plane legibility:** `RefractedReticleSurface` renders the ambient caustic wash and a deterministically scattered `+ · . : /` reticle (per-card hash seed with empty cells and subtle jitter so no mechanical grid or diagonal repeats appear) into one static `Canvas` layer underneath sharp foreground SwiftUI text.
-- **Single GPU pass:** When triggered by a tap, selection change, or re-ranking promotion, `TimelineView(.animation(paused: !isRippling))` advances a `0.62s` radial ripple through `ShaderLibrary.frostedRefraction`:
+- **Single GPU pass:** When triggered by a tap, selection change, or re-ranking promotion, `TimelineView(.animation(paused: !isRippling))` advances a `0.8s` radial ripple with a fainter echo ring trailing it, while the card dips to 97% and springs back, through `ShaderLibrary.frostedRefraction`:
   - Displaces pixels radially along the smooth cosine wave band so the `+ ·` reticle visibly moves and bends on the wave.
   - Averages a 5-tap frosted optical blur scaled by wave intensity.
   - Samples Red (`0.72×`), Green (`1.0×`), and Blue (`1.30×`) along the lens offset so natural warm/cool edge dispersion emerges only from bending light—never painted on as static red/blue chrome.
 - **Scoped per-card ripple:** Each `FrostedGlassCard` manages its own tap origin and ripple state (`SpatialTapGesture`) so a tap ripples **only** the card you touched—never sibling cards.
-- **Zero idle burn:** Outside the `0.62s` frosted ripple, `TimelineView` pauses and `.layerEffect(..., isEnabled: false)` bypasses the shader completely.
+- **Zero idle burn:** Outside the `0.8s` frosted ripple, `TimelineView` pauses and `.layerEffect(..., isEnabled: false)` bypasses the shader completely.
 - **Draw once per transition:** The reticle canvas is an `Equatable` view, so animation frames reuse the drawn layer and only redraw when the palette, seed, or contrast setting changes.
 
 - **Quiet ASCII touches:** While Salio finds your location or searches, `AsciiLoader` sweeps a `+` along a short `· : + : ·` track beside a playful status word that changes every ~1.8s (`Rummaging…`, `Moseying…`, `Getting our bearings…`) (static under `Reduce Motion`; VoiceOver reads a plain label such as “Finding places”). On the open Duo, `BookSpine` stitches a faint `:` column down the fold like a book's binding, and **Also nearby** rows join names to distances with `DotLeader` dots like a contents page. None of these sit over text or take taps.
