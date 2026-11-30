@@ -652,11 +652,22 @@ private struct FeedView: View {
             }
         case .results:
             VStack(alignment: .leading, spacing: 10) {
-                Text(search.refresh.rawValue)
-                    .font(.caption.weight(.semibold))
-                    .textCase(.uppercase)
-                    .foregroundStyle(palette.muted)
-                    .padding(.horizontal, 4)
+                Group {
+                    if search.refresh == .updating {
+                        // The old rows stay put; the loader says new ones are on the way.
+                        AsciiLoader(
+                            palette: palette,
+                            label: search.refresh.rawValue,
+                            words: ["Reshuffling…", "Rummaging…", "Tidying up…", "Rethinking…", "Sniffing around…"]
+                        )
+                    } else {
+                        Text(search.refresh.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .textCase(.uppercase)
+                            .foregroundStyle(palette.muted)
+                    }
+                }
+                .padding(.horizontal, 4)
 
                 if let featured = search.results.first {
                     featuredLiveRow(featured)
