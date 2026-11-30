@@ -156,60 +156,41 @@ struct RefractedReticleSurface: View {
                 let progress = isRippling ? rippleProgress(at: timeline.date) : nil
                 let active = allowsRefraction && progress != nil
                 let t = progress ?? 0
-                let eased = 1 - pow(1 - t, 3)
-                let maxRadius = hypot(size.width, size.height) * 0.95
                 let origin = rippleOrigin.map {
                     CGPoint(
                         x: min(max($0.x, size.width * 0.08), size.width * 0.92),
                         y: min(max($0.y, size.height * 0.08), size.height * 0.92)
                     )
                 } ?? CGPoint(x: size.width * 0.55, y: size.height * 0.48)
+                let reach = hypot(max(origin.x, size.width - origin.x), max(origin.y, size.height - origin.y))
+                let radius = (1 - pow(1 - t, 2)) * reach
                 let strength = active ? Float(sin(t * .pi)) : 0
                 let echo = max(0, t - Self.echoDelay) / (1 - Self.echoDelay)
-                let echoStrength = active ? Float(sin(echo * .pi) * 0.55) : 0
 
                 // Equatable so ripple frames reuse the drawn reticle instead of redrawing it.
                 ZStack {
                     ReticleCanvas(palette: palette, seed: seed, showsReticle: contrast != .increased)
                         .equatable()
-                    if active {
-                        // A faint tinted wavefront under the glass, so the ripple reads even where the
-                        // reticle is sparse. The shader bends it and splits its colour like the rest.
-                        let radius = eased * maxRadius
+                    if active && echo > 0 {
+                        let diameter = (1 - pow(1 - echo, 2)) * reach * 1.5
                         Circle()
-                            .stroke(
-                                AngularGradient(colors: [palette.signal, palette.causticWarm, palette.causticCool, palette.signal], center: .center),
-                                lineWidth: 3 + 9 * (1 - t)
-                            )
-                            .opacity(0.35 * (1 - t))
-                            .frame(width: radius * 2, height: radius * 2)
+                            .stroke(palette.signal.opacity(0.12 * sin(echo * .pi)), lineWidth: 1)
+                            .frame(width: diameter, height: diameter)
                             .position(origin)
                     }
                 }
                     .layerEffect(
                         ShaderLibrary.frostedRefraction(
                             .float2(origin),
-                            .float(Float(eased * maxRadius)),
-                            .float(34),
+                            .float(Float(radius)),
+                            .float(40),
                             .float(strength),
-                            .float(2.6),
-                            .float(1.5)
+                            .float(1.8),
+                            .float(1.6),
+                            .float(0.28)
                         ),
                         maxSampleOffset: CGSize(width: 20, height: 20),
                         isEnabled: active
-                    )
-                    // A thinner, fainter ring follows the first, like the second wave of a drop.
-                    .layerEffect(
-                        ShaderLibrary.frostedRefraction(
-                            .float2(origin),
-                            .float(Float((1 - pow(1 - echo, 3)) * maxRadius * 0.75)),
-                            .float(20),
-                            .float(echoStrength),
-                            .float(1.6),
-                            .float(1.5)
-                        ),
-                        maxSampleOffset: CGSize(width: 20, height: 20),
-                        isEnabled: active && echo > 0
                     )
             }
         }
@@ -960,8 +941,8 @@ struct SalioOpening: View {
                             .float(64),
                             .float(sin(progress * .pi) * 0.85),
                             .float(1.8),
-                            // A stronger colour split than the cards' ripple, so the pulse reads as glass.
-                            .float(1.6)
+                            .float(1.6),
+                            .float(0)
                         ),
                         maxSampleOffset: CGSize(width: 20, height: 20),
                         isEnabled: progress > 0 && progress < 1
