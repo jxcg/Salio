@@ -164,7 +164,7 @@ struct RefractedReticleSurface: View {
                 } ?? CGPoint(x: size.width * 0.55, y: size.height * 0.48)
                 let reach = hypot(max(origin.x, size.width - origin.x), max(origin.y, size.height - origin.y))
                 let radius = (1 - pow(1 - t, 2)) * reach
-                let strength = active ? Float(sin(t * .pi)) : 0
+                let strength = active ? Float(0.6 * sin(t * .pi)) : 0
                 let echo = max(0, t - Self.echoDelay) / (1 - Self.echoDelay)
 
                 // Equatable so ripple frames reuse the drawn reticle instead of redrawing it.
@@ -174,7 +174,7 @@ struct RefractedReticleSurface: View {
                     if active && echo > 0 {
                         let radius = (1 - pow(1 - echo, 2)) * reach * 0.75
                         RadialGradient(
-                            colors: [.clear, palette.signal.opacity(0.08 * sin(echo * .pi)), .clear],
+                            colors: [.clear, palette.signal.opacity(0.04 * sin(echo * .pi)), .clear],
                             center: UnitPoint(x: origin.x / max(1, size.width), y: origin.y / max(1, size.height)),
                             startRadius: max(0, radius - 12), endRadius: radius + 12
                         )
