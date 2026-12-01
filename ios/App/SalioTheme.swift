@@ -172,11 +172,12 @@ struct RefractedReticleSurface: View {
                     ReticleCanvas(palette: palette, seed: seed, showsReticle: contrast != .increased)
                         .equatable()
                     if active && echo > 0 {
-                        let diameter = (1 - pow(1 - echo, 2)) * reach * 1.5
-                        Circle()
-                            .stroke(palette.signal.opacity(0.12 * sin(echo * .pi)), lineWidth: 1)
-                            .frame(width: diameter, height: diameter)
-                            .position(origin)
+                        let radius = (1 - pow(1 - echo, 2)) * reach * 0.75
+                        RadialGradient(
+                            colors: [.clear, palette.signal.opacity(0.08 * sin(echo * .pi)), .clear],
+                            center: UnitPoint(x: origin.x / max(1, size.width), y: origin.y / max(1, size.height)),
+                            startRadius: max(0, radius - 12), endRadius: radius + 12
+                        )
                     }
                 }
                     .layerEffect(
@@ -187,7 +188,7 @@ struct RefractedReticleSurface: View {
                             .float(strength),
                             .float(1.8),
                             .float(1.6),
-                            .float(0.28)
+                            .float(0.16)
                         ),
                         maxSampleOffset: CGSize(width: 20, height: 20),
                         isEnabled: active

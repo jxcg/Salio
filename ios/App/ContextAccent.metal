@@ -51,9 +51,8 @@ static half4 sampleFrosted(SwiftUI::Layer layer, float2 p, float blur) {
     half a = colour.a;
     half3 rgb = colour.rgb + half(wave * 0.045f) * a;
     if (rimStrength > 0) {
-        // Refract a thin neutral rim at the same three offsets as the glass samples.
-        // It catches light on a dark card and casts a shadow on a light one.
-        half3 rim = half3(1.0f - smoothstep(0.0f, 3.5f, abs(dist - radius - bends)));
+        // Let the channel highlights overlap into a soft bloom rather than three fine outlines.
+        half3 rim = half3(1.0f - smoothstep(0.0f, bandWidth * 0.5f, abs(dist - radius - bends)));
         rgb += (half3(a) - 2.0h * colour.rgb) * rim * half(rimStrength * wave);
     }
     return half4(min(rgb, half3(a)), a);
