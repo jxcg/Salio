@@ -136,6 +136,7 @@ struct RefractedReticleSurface: View {
     let rippleOrigin: CGPoint?
     var seed: Int = 0
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.colorSchemeContrast) private var contrast
@@ -173,8 +174,9 @@ struct RefractedReticleSurface: View {
                         .equatable()
                     if active && echo > 0 {
                         let radius = (1 - pow(1 - echo, 2)) * reach * 0.75
+                        let echoColor = colorScheme == .dark ? palette.signal : Color.white
                         RadialGradient(
-                            colors: [.clear, palette.signal.opacity(0.04 * sin(echo * .pi)), .clear],
+                            colors: [.clear, echoColor.opacity(0.04 * sin(echo * .pi)), .clear],
                             center: UnitPoint(x: origin.x / max(1, size.width), y: origin.y / max(1, size.height)),
                             startRadius: max(0, radius - 12), endRadius: radius + 12
                         )
@@ -188,7 +190,8 @@ struct RefractedReticleSurface: View {
                             .float(strength),
                             .float(1.8),
                             .float(1.6),
-                            .float(0.16)
+                            // On pale cards the contrast rim reads as a shadow; keep only the glass.
+                            .float(colorScheme == .dark ? 0.16 : 0)
                         ),
                         maxSampleOffset: CGSize(width: 20, height: 20),
                         isEnabled: active
