@@ -13,16 +13,44 @@ struct SalioApp: App {
     @State private var showsOpening = true
     @State private var feedReady = false
     @State private var feedFound = false
+    /// Bumped to play the opening again, such as when onboarding hands over to the feed.
+    @State private var openingRun = 0
+    @AppStorage(OnboardingView.finishedKey) private var finishedOnboarding = false
+    /// False after someone skips the location step, so the feed waits for them to ask instead.
+    @State private var requestsLocation = true
 
     var body: some Scene {
         WindowGroup {
-            FeedView(profileContainer: profileContainer) { found in
+            FeedView(
+                profileContainer: profileContainer,
+                setUp: finishedOnboarding,
+                requestsLocation: requestsLocation
+            ) { found in
                 feedFound = found
                 feedReady = true
             }
             .overlay {
+                if !finishedOnboarding {
+                    OnboardingView(container: try? profileContainer.get()) { allowsLocation in
+                        requestsLocation = allowsLocation
+                        if allowsLocation {
+                            // Burst open onto the feed once it has loaded with the new choices.
+                            feedReady = false
+                            feedFound = false
+                            openingRun += 1
+                            showsOpening = true
+                            finishedOnboarding = true
+                        } else {
+                            withAnimation(.easeOut(duration: 0.25)) { finishedOnboarding = true }
+                        }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .overlay {
                 if showsOpening {
                     SalioOpening(ready: feedReady, found: feedFound) { showsOpening = false }
+                        .id(openingRun)
                     #if DEBUG
                     // The opening hides itself from accessibility, so UI tests see it through this marker.
                     if ProcessInfo.processInfo.arguments.contains("-SALIOShowOpening") {
@@ -126,7 +154,8 @@ extension MKPointOfInterestCategory {
 }
 
 enum PlaceRequest: Sendable {
-    case nearby(CLLocationCoordinate2D)
+    /// Places within walking distance of the centre, of these categories only, or of every kind when empty.
+    case nearby(CLLocationCoordinate2D, categories: [MKPointOfInterestCategory])
     case text(String, near: CLLocationCoordinate2D?)
 }
 
@@ -136,18 +165,14 @@ protocol PlaceSearching: Sendable {
 
 struct MapKitPlaceSearcher: PlaceSearching {
     private static let nearbyRadiusMeters: CLLocationDistance = 1_000
-    private static let nearbyCategories: [MKPointOfInterestCategory] = [
-        .cafe, .bakery, .restaurant, .brewery, .nightlife, .foodMarket,
-        .museum, .movieTheater, .theater, .musicVenue, .landmark,
-        .park, .beach, .zoo, .aquarium, .amusementPark,
-    ]
 
     func search(_ request: PlaceRequest) async throws -> [LivePlace] {
         let search: MKLocalSearch
         switch request {
-        case .nearby(let center):
+        case .nearby(let center, let categories):
             let request = MKLocalPointsOfInterestRequest(center: center, radius: Self.nearbyRadiusMeters)
-            request.pointOfInterestFilter = MKPointOfInterestFilter(including: Self.nearbyCategories)
+            let wanted = categories.isEmpty ? Preferences.categories(for: Preferences.kindNames) : categories
+            request.pointOfInterestFilter = MKPointOfInterestFilter(including: wanted)
             search = MKLocalSearch(request: request)
         case .text(let query, let center):
             let request = MKLocalSearch.Request()
@@ -191,6 +216,8 @@ struct StubPlaceSearcher: PlaceSearching {
                   latitude: 51.5128, longitude: -0.1300),
         LivePlace(id: "stub-cinema", name: "Stub Cinema", address: "2 Stub Street", category: .movieTheater,
                   latitude: 51.5160, longitude: -0.1238),
+        LivePlace(id: "stub-restaurant", name: "Stub Kitchen", address: "3 Stub Street", category: .restaurant,
+                  latitude: 51.5175, longitude: -0.1200),
     ]
 
     var results: [LivePlace]
@@ -201,7 +228,8 @@ struct StubPlaceSearcher: PlaceSearching {
     func search(_ request: PlaceRequest) async throws -> [LivePlace] {
         if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
         if let error { throw error }
-        return results
+        guard case .nearby(_, let categories) = request, !categories.isEmpty else { return results }
+        return results.filter { $0.category.map(categories.contains) ?? false }
     }
 }
 
@@ -223,8 +251,6 @@ final class SearchModel {
     private(set) var searchCount = 0
 
     private let searcher: any PlaceSearching
-    private var rawNearbyResults: [LivePlace] = []
-    private var nearbyCenter: CLLocationCoordinate2D?
 
     init(searcher: any PlaceSearching) {
         self.searcher = searcher
@@ -233,63 +259,33 @@ final class SearchModel {
     func submit(near center: CLLocationCoordinate2D? = nil) async {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        await load(.text(text, near: center), nearby: false, interests: [])
+        await load(.text(text, near: center))
     }
 
-    func loadNearby(near center: CLLocationCoordinate2D, matching interests: [String]) async {
-        nearbyCenter = center
-        await load(.nearby(center), nearby: true, interests: interests)
+    /// Only the chosen kinds of place, or every kind when `kinds` is empty, nearest first.
+    func loadNearby(near center: CLLocationCoordinate2D, kinds: [String]) async {
+        await load(.nearby(center, categories: Preferences.categories(for: kinds)))
     }
 
-    func reprioritize(for interests: [String]) {
-        guard isNearbyResults else { return }
-        results = Self.prioritized(rawNearbyResults, for: interests, near: nearbyCenter)
-    }
-
-    func matchReason(for place: LivePlace, interests: [String]) -> String? {
-        guard isNearbyResults,
-              let interest = Preferences.matchingInterest(for: place.category, in: interests) else { return nil }
-        return "Matches \(interest)"
-    }
-
-    private func load(_ request: PlaceRequest, nearby: Bool, interests: [String]) async {
+    private func load(_ request: PlaceRequest) async {
         guard status != .searching else { return }
         searchCount += 1
         status = .searching
         do {
             let places = try await searcher.search(request)
-            isNearbyResults = nearby
-            rawNearbyResults = nearby ? places : []
-            results = nearby ? Self.prioritized(places, for: interests, near: nearbyCenter) : places
+            if case .nearby(let center, _) = request {
+                isNearbyResults = true
+                results = places.sorted { $0.distance(from: center) < $1.distance(from: center) }
+            } else {
+                isNearbyResults = false
+                results = places
+            }
             status = results.isEmpty ? .empty : .results
         } catch {
             isNearbyResults = false
-            rawNearbyResults = []
             results = []
             status = .failed
         }
-    }
-
-    /// Interest matches first, and each group nearest first.
-    private static func prioritized(
-        _ places: [LivePlace],
-        for interests: [String],
-        near center: CLLocationCoordinate2D?
-    ) -> [LivePlace] {
-        let ordered = center.map { center in
-            places.sorted { $0.distance(from: center) < $1.distance(from: center) }
-        } ?? places
-        guard !interests.isEmpty else { return ordered }
-        var matches: [LivePlace] = []
-        var others: [LivePlace] = []
-        for place in ordered {
-            if Preferences.matchingInterest(for: place.category, in: interests) != nil {
-                matches.append(place)
-            } else {
-                others.append(place)
-            }
-        }
-        return matches + others
     }
 
     static func liveSearcher() -> any PlaceSearching {
@@ -310,115 +306,33 @@ final class SearchModel {
     }
 }
 
-#if compiler(>=6.4.2)
-/// Reads the hinge angle from UIKit, which SwiftUI's `onHingeChange` doesn't expose, and turns how fast
-/// it's moving into how frosted the Duo's left page should be: 0 is clear, 1 is fully frosted.
-@available(iOS 27.1, *)
-private struct HingeReader: UIViewRepresentable {
-    /// Called with the frost amount and the animation to reach it.
-    let onFrost: (Double, Animation) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.isUserInteractionEnabled = false
-        let coordinator = context.coordinator
-        view.addInteraction(UIHingeInteraction { _, update in
-            MainActor.assumeIsolated { coordinator.update(update.hinge) }
-        })
-        return view
-    }
-
-    func updateUIView(_ view: UIView, context: Context) {
-        context.coordinator.onFrost = onFrost
-    }
-
-    @MainActor
-    final class Coordinator {
-        /// How long the angle must hold still before the frost clears.
-        static let restDelay: Duration = .milliseconds(200)
-        /// Angle changes under about half a degree are sensor noise, not motion.
-        static let jitter: CGFloat = 0.009
-        /// Hinge speed that frosts the page fully, in radians a second (about 115° a second).
-        static let fullFrostSpeed = 2.0
-
-        var onFrost: (Double, Animation) -> Void = { _, _ in }
-        private var lastMove: (angle: CGFloat, time: ContinuousClock.Instant)?
-        private var speed = 0.0
-        private var rest: Task<Void, Never>?
-
-        func update(_ hinge: UIHinge?) {
-            guard let hinge, hinge.status != .closed else {
-                stop()
-                onFrost(hinge == nil ? 0 : 1, .easeOut(duration: 0.2))
-                return
-            }
-            let now = ContinuousClock.now
-            guard let lastMove else {
-                lastMove = (hinge.angle, now)
-                clearWhenStill()
-                return
-            }
-            // Measure from the last real move, so slow turns add up past the noise threshold.
-            let delta = abs(hinge.angle - lastMove.angle)
-            guard delta > Self.jitter else { return }
-            let elapsed = now - lastMove.time
-            let seconds = max(Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18, 1 / 120)
-            speed = speed * 0.5 + Double(delta) / seconds * 0.5
-            self.lastMove = (hinge.angle, now)
-            onFrost(min(1, speed / Self.fullFrostSpeed), .linear(duration: 0.12))
-            clearWhenStill()
-        }
-
-        private func clearWhenStill() {
-            rest?.cancel()
-            rest = Task { [weak self] in
-                try? await Task.sleep(for: Self.restDelay)
-                guard let self, !Task.isCancelled else { return }
-                speed = 0
-                onFrost(0, .easeInOut(duration: 0.35))
-            }
-        }
-
-        private func stop() {
-            rest?.cancel()
-            lastMove = nil
-            speed = 0
-        }
-    }
-}
-#endif
-
 private enum Selection: Hashable {
     case sample(FeedEntry.ID)
     case live(LivePlace.ID)
 }
 
 private struct FeedView: View {
-    private enum ProfileSheet: String, Identifiable {
-        case onboarding, profile
-        var id: String { rawValue }
-    }
-
     let profileContainer: Result<ModelContainer, any Error>
+    /// False while onboarding covers the feed, so nothing loads or asks for location underneath it.
+    var setUp = true
+    /// Whether Nearby may ask iOS for location as soon as the feed is set up.
+    var requestsLocation = true
     /// Called once the first Nearby load has finished, with whether it found places. It is also called
     /// when the load failed, found nothing, or had no location.
     var onFirstLoad: (_ found: Bool) -> Void = { _ in }
     private let entries = FeedEntry.samples
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.openURL) private var openURL
     @AppStorage(SalioAppearance.storageKey) private var appearance: SalioAppearance = .mistGlass
     @State private var selection: Selection?
     @State private var compactColumn: NavigationSplitViewColumn = .detail
     @State private var search = SearchModel(searcher: SearchModel.liveSearcher())
-    @State private var profileSheet: ProfileSheet?
-    @AppStorage(SalioTestStore.scopedKey("finishedInterestSetup")) private var finishedInterestSetup = false
-    @State private var activeInterests: [String] = []
+    @State private var showsProfile = false
+    /// The kinds of place saved in Profile; empty means every kind.
+    @State private var savedKinds: [String] = []
+    /// Kinds chosen on the feed for this session only, or nil to follow `savedKinds`.
+    @State private var sessionKinds: [String]?
     @State private var center: CLLocationCoordinate2D?
     @State private var locating = false
     @State private var didLocate = false
@@ -427,8 +341,6 @@ private struct FeedView: View {
     @State private var railCamera: MapCameraPosition = .automatic
     @State private var featuredCardRipple = 0
     @State private var mapCardRipple = 0
-    /// How frosted the Duo's left page is, from 0 (clear) to 1, following how fast the hinge moves.
-    @State private var railFrost = 0.0
     @State private var compactFeedWidth: CGFloat?
     /// Width from the window's leading edge to the Duo fold, so the inner display splits like an open book.
     @State private var foldOffset: CGFloat?
@@ -437,10 +349,8 @@ private struct FeedView: View {
         appearance.palette(for: colorScheme)
     }
 
-    private var railMapRevealKey: String {
-        if let live = selectedLive { return "live-\(live.id)" }
-        if let sample = selectedSample { return "sample-\(sample.id)" }
-        return "initial"
+    private var activeKinds: [String] {
+        sessionKinds ?? savedKinds
     }
 
     private var selectedSample: FeedEntry? {
@@ -455,50 +365,16 @@ private struct FeedView: View {
         return search.results.first { $0.id == id }
     }
 
-    private var allowsUnfoldMotion: Bool {
-        !reduceMotion && !voiceOver && contrast != .increased
-    }
-
-    @ViewBuilder var body: some View {
-        // Build without hinge support on toolchains that predate the Duo SDK.
-        #if compiler(>=6.4.2)
-        if #available(iOS 27.1, *) {
-            splitView
-                .background {
-                    HingeReader { frost, animation in
-                        withAnimation(animation) { railFrost = frost }
-                    }
-                }
-        } else {
-            splitView
-        }
-        #else
-        splitView
-        #endif
-    }
-
-    private var splitView: some View {
+    var body: some View {
         Group {
             if let foldOffset {
                 // Open Duo: two pages meet at the fold, and the right page keeps the cover's feed.
                 HStack(spacing: 0) {
-                    let frost = allowsUnfoldMotion ? railFrost : 0
-                    let frosted = frost > 0.05
                     NavigationStack {
                         placeContext.navigationBarTitleDisplayMode(.inline)
                     }
-                    .accessibilityHidden(frosted)
-                    // One frosted layer over the whole left page, title and map included, as thick as the hinge is fast.
-                    .overlay {
-                        Rectangle()
-                            .fill(.thinMaterial)
-                            .opacity(frost)
-                            .ignoresSafeArea()
-                            .allowsHitTesting(frosted)
-                            .accessibilityHidden(true)
-                    }
                     .frame(width: foldOffset)
-                    // Nothing on the left page, ASCII veil included, may draw past the fold while folding.
+                    // Nothing on the left page may draw past the fold while folding.
                     // The mask runs full height so the page can still reach under the status bar.
                     .mask { Rectangle().ignoresSafeArea(edges: .vertical) }
                     NavigationStack { feedPage }
@@ -521,29 +397,33 @@ private struct FeedView: View {
         }
         .background { foldReader }
         .tint(palette.signal)
-        .sheet(item: $profileSheet) { sheet in
+        .sheet(isPresented: $showsProfile) {
             switch profileContainer {
             case .success(let container):
                 ProfileView(
-                    interestsOnly: sheet == .onboarding,
-                    onSave: { interests in
-                        finishedInterestSetup = true
-                        activeInterests = interests
-                        search.reprioritize(for: interests)
+                    onSave: { kinds in
+                        savedKinds = kinds
+                        sessionKinds = nil
+                        Task { await reloadNearby() }
                     },
                     onReset: {
-                        finishedInterestSetup = false
-                        activeInterests = []
-                        search.reprioritize(for: [])
-                    }
+                        savedKinds = []
+                        sessionKinds = nil
+                    },
+                    onSetUpAgain: { showsProfile = false }
                 )
                 .modelContainer(container)
             case .failure: ContentUnavailableView("Profile unavailable", systemImage: "person.crop.circle")
             }
         }
-        .task {
+        .task(id: setUp) {
+            // While onboarding covers the feed, let the opening fade onto it straight away.
+            guard setUp else { return onFirstLoad(false) }
+            savedKinds = Preferences.kinds(from: (try? profileContainer.get().mainContext
+                .fetch(FetchDescriptor<Preferences>()).first?.interests) ?? [])
+            sessionKinds = nil
             syncRailCamera()
-            await locate(initial: true)
+            if requestsLocation { await locate(initial: !didLocate) }
             onFirstLoad(search.status == .results)
         }
         .onChange(of: search.results) {
@@ -559,7 +439,6 @@ private struct FeedView: View {
         Group {
             if showMap, search.status == .results {
                 placesMap
-                    .mapBlurReveal(palette: palette, trigger: showMap)
                     .safeAreaInset(edge: .bottom) {
                         if let place = selectedLive {
                             FrostedGlassCard(
@@ -595,7 +474,7 @@ private struct FeedView: View {
                     }
                     .accessibilityIdentifier(showMap ? "show-list" : "show-map")
                 }
-                Button("Profile", systemImage: "person.crop.circle") { profileSheet = .profile }
+                Button("Profile", systemImage: "person.crop.circle") { showsProfile = true }
             }
         }
     }
@@ -648,49 +527,11 @@ private struct FeedView: View {
                         .accessibilityIdentifier("search-count")
                 }
 
-                searchSections
-
-                if !finishedInterestSetup, case .success = profileContainer {
-                    FrostedGlassCard(
-                        palette: palette,
-                        seedKey: "onboarding",
-                        salt: 4219,
-                        tapToRipple: true
-                    ) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Make it yours")
-                                    .font(.headline.weight(.bold))
-                                    .foregroundStyle(palette.ink)
-                                Text("Choose what you like to see matching places first.")
-                                    .font(.subheadline)
-                                    .foregroundStyle(palette.muted)
-                            }
-                            HStack(spacing: 8) {
-                                Button("Choose interests") {
-                                    profileSheet = .onboarding
-                                }
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(palette.onCTA)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(palette.ink, in: Capsule())
-                                .buttonStyle(.plain)
-
-                                Button("Skip for now") {
-                                    finishedInterestSetup = true
-                                }
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(palette.ink)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(palette.soft, in: Capsule())
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+                if center != nil {
+                    kindFilter
                 }
+
+                searchSections
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Sample places")
@@ -772,6 +613,16 @@ private struct FeedView: View {
                         Text("Search places or turn on location to see what’s nearby.")
                             .font(.subheadline)
                             .foregroundStyle(palette.muted)
+                        if !requestsLocation, !didLocate {
+                            Button("Use my location") { Task { await locate(initial: true) } }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.onCTA)
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 44)
+                                .background(palette.ink, in: Capsule())
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("use-location")
+                        }
                         // By now Salio has already asked for location, so only Settings can turn it on.
                         if didLocate, center == nil, let settings = URL(string: UIApplication.openSettingsURLString) {
                             Button("Turn on location") { openURL(settings) }
@@ -828,9 +679,25 @@ private struct FeedView: View {
             }
         case .empty:
             statusCard {
-                Text("No matches. Try a different search.")
-                    .font(.subheadline)
-                    .foregroundStyle(palette.muted)
+                if search.isNearbyResults, !activeKinds.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Nothing like that within walking distance.")
+                            .font(.subheadline)
+                            .foregroundStyle(palette.muted)
+                        Button("Show everything") { showKinds([]) }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.onCTA)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .background(palette.ink, in: Capsule())
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("show-everything")
+                    }
+                } else {
+                    Text("No matches. Try a different search.")
+                        .font(.subheadline)
+                        .foregroundStyle(palette.muted)
+                }
             }
         case .failed:
             statusCard {
@@ -937,7 +804,6 @@ private struct FeedView: View {
 
     /// A marker, then the name joined by dots to its distance, like an atlas index entry.
     private func livePlaceContent(_ place: LivePlace, featured: Bool) -> some View {
-        let reason = search.matchReason(for: place, interests: activeInterests)
         let summary = place.summary
         return HStack(alignment: .firstTextBaseline, spacing: 12) {
             IndexMarker(number: indexNumber(of: place), selected: selection == .live(place.id), palette: palette)
@@ -957,26 +823,11 @@ private struct FeedView: View {
                         Spacer(minLength: 0)
                     }
                 }
-                if !summary.isEmpty || reason != nil {
-                    HStack(spacing: 4) {
-                        if !summary.isEmpty {
-                            Text(summary)
-                                .foregroundStyle(palette.muted)
-                                .lineLimit(1)
-                        }
-                        if let reason {
-                            if !summary.isEmpty {
-                                Text("·")
-                                    .foregroundStyle(palette.muted)
-                                    .accessibilityHidden(true)
-                            }
-                            Text(reason)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(palette.signal)
-                                .layoutPriority(1)
-                        }
-                    }
-                    .font(.subheadline)
+                if !summary.isEmpty {
+                    Text(summary)
+                        .font(.subheadline)
+                        .foregroundStyle(palette.muted)
+                        .lineLimit(1)
                 }
             }
         }
@@ -992,8 +843,6 @@ private struct FeedView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 railMap
-                    // Already showing when the opening tears onto it, so it only reveals a new selection.
-                    .mapBlurReveal(palette: palette, trigger: railMapRevealKey, revealsOnAppear: false)
                     .frame(height: foldOffset == nil ? 180 : 240)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .overlay(
@@ -1048,11 +897,6 @@ private struct FeedView: View {
                                 tapToRipple: true
                             ) {
                                 VStack(alignment: .leading, spacing: 10) {
-                                    if let reason = search.matchReason(for: live, interests: activeInterests) {
-                                        Text(reason)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(palette.signal)
-                                    }
                                     Text(live.name)
                                         .font(.headline)
                                         .foregroundStyle(palette.ink)
@@ -1246,9 +1090,49 @@ private struct FeedView: View {
         didLocate = true
         guard let center, search.searchCount == searchCount, !initial || searchCount == 0 else { return }
         if !initial { search.query = "" }
-        let interests = (try? profileContainer.get().mainContext.fetch(FetchDescriptor<Preferences>()).first?.interests) ?? []
-        activeInterests = interests
-        await search.loadNearby(near: center, matching: interests)
+        await search.loadNearby(near: center, kinds: activeKinds)
+    }
+
+    /// Loads Nearby again with the active kinds, clearing any text search.
+    private func reloadNearby() async {
+        guard let center else { return }
+        search.query = ""
+        await search.loadNearby(near: center, kinds: activeKinds)
+    }
+
+    /// Shows these kinds for this session only; the saved choice in Profile stays as it is.
+    private func showKinds(_ kinds: [String]) {
+        sessionKinds = kinds == savedKinds ? nil : kinds
+        Task { await reloadNearby() }
+    }
+
+    /// Chips that narrow Nearby for this session, with a way back to the saved choice.
+    private var kindFilter: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                if sessionKinds != nil {
+                    KindChip(title: "Reset", symbol: "arrow.uturn.backward", selected: false, palette: palette) {
+                        showKinds(savedKinds)
+                    }
+                    .accessibilityIdentifier("kind-reset")
+                }
+                KindChip(title: "Everything", symbol: nil, selected: activeKinds.isEmpty, palette: palette) {
+                    showKinds([])
+                }
+                .accessibilityIdentifier("kind-everything")
+                ForEach(Preferences.kinds, id: \.name) { kind in
+                    let selected = activeKinds.contains(kind.name)
+                    KindChip(title: kind.name, symbol: kind.symbol, selected: selected, palette: palette) {
+                        let next = selected ? activeKinds.filter { $0 != kind.name } : activeKinds + [kind.name]
+                        showKinds(Preferences.kindNames.filter(next.contains))
+                    }
+                    .accessibilityIdentifier("kind-\(kind.name)")
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+        .scrollIndicators(.hidden)
+        .disabled(search.status == .searching || locating)
     }
 
     private static let locationTimeout: TimeInterval = 12
