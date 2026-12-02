@@ -51,6 +51,15 @@ struct SalioApp: App {
                 if showsOpening {
                     SalioOpening(ready: feedReady, found: feedFound) { showsOpening = false }
                         .id(openingRun)
+                    #if DEBUG
+                    // The opening hides itself from accessibility, so UI tests see it through this marker.
+                    if ProcessInfo.processInfo.arguments.contains("-SALIOShowOpening") {
+                        Color.clear.frame(width: 1, height: 1)
+                            .accessibilityElement()
+                            .accessibilityIdentifier("salio-opening")
+                            .allowsHitTesting(false)
+                    }
+                    #endif
                 }
             }
         }
@@ -213,8 +222,11 @@ struct StubPlaceSearcher: PlaceSearching {
 
     var results: [LivePlace]
     var error: (any Error)?
+    /// How long a search takes, so tests can hold the launch screen on a slow first load.
+    var delay: TimeInterval = 0
 
     func search(_ request: PlaceRequest) async throws -> [LivePlace] {
+        if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
         if let error { throw error }
         guard case .nearby(_, let categories) = request, !categories.isEmpty else { return results }
         return results.filter { $0.category.map(categories.contains) ?? false }
@@ -234,10 +246,18 @@ final class SearchModel {
 
     var query = ""
     private(set) var status: Status = .idle
+    // A Nearby reload can be in flight while the previous results are still on screen.
+    enum Refresh: String {
+        case idle = "Results"
+        case updating = "Updating · Previous results"
+        case failed = "Couldn’t update · Previous results"
+    }
+    private(set) var refresh: Refresh = .idle
     private(set) var results: [LivePlace] = []
     private(set) var rankingReasons: [LivePlace.ID: String] = [:]
     private(set) var isNearbyResults = false
     private(set) var searchCount = 0
+    private(set) var displayedRequest = 0
 
     private let searcher: any PlaceSearching
 
@@ -251,23 +271,32 @@ final class SearchModel {
         await load(.text(text, near: center))
     }
 
-    func loadNearby(near center: CLLocationCoordinate2D, kinds: [String], preferences: Preferences? = nil,
-                    during period: Preferences.Period = .current) async {
-        await load(.nearby(center, categories: Preferences.categories(for: kinds)), preferences: preferences, during: period)
+    func loadNearby(near center: CLLocationCoordinate2D, kinds: [String], during period: Preferences.Period = .current,
+                    preferences: () -> Preferences? = { nil }) async {
+        await load(.nearby(center, categories: Preferences.categories(for: kinds)), during: period, preferences: preferences)
     }
 
-    private func load(_ request: PlaceRequest, preferences: Preferences? = nil, during period: Preferences.Period = .current) async {
-        guard status != .searching else { return }
+    private func load(_ request: PlaceRequest, during period: Preferences.Period = .current,
+                      preferences: () -> Preferences? = { nil }) async {
         searchCount += 1
-        status = .searching
-        rankingReasons = [:]
+        let requestNumber = searchCount
+        if case .nearby = request, status == .results {
+            refresh = .updating
+        } else {
+            refresh = .idle
+            status = .searching
+        }
         do {
             let places = try await searcher.search(request)
+            guard requestNumber == searchCount else { return }
+            refresh = .idle
+            displayedRequest = requestNumber
+            rankingReasons = [:]
             if case .nearby(let center, _) = request {
                 isNearbyResults = true
                 let nearest = places.map { ($0, $0.distance(from: center)) }.sorted { $0.1 < $1.1 }.map(\.0)
                 results = nearest
-                if let preferences, preferences.nearbyScores != nil {
+                if let preferences = preferences(), preferences.nearbyScores != nil {
                     // Stable sort preserves distance for tied scores. Don't move rows again until the next load.
                     let ranked = nearest.enumerated().map { index, place in
                         let points = Preferences.kind(of: place).map { preferences.points(for: $0, during: period) } ?? 0
@@ -284,7 +313,13 @@ final class SearchModel {
             }
             status = results.isEmpty ? .empty : .results
         } catch {
+            guard requestNumber == searchCount else { return }
+            if refresh == .updating {
+                refresh = .failed
+                return
+            }
             isNearbyResults = false
+            rankingReasons = [:]
             results = []
             status = .failed
         }
@@ -299,7 +334,10 @@ final class SearchModel {
             return StubPlaceSearcher(results: [], error: URLError(.badURL))
         }
         if arguments.contains("-SALIOStubSearch") {
-            return StubPlaceSearcher(results: StubPlaceSearcher.fixedPlaces, error: nil)
+            // `-SALIOStubSearchDelay <seconds>` slows the stub down.
+            let delay = arguments.firstIndex(of: "-SALIOStubSearchDelay")
+                .flatMap { arguments.indices.contains($0 + 1) ? Double(arguments[$0 + 1]) : nil } ?? 0
+            return StubPlaceSearcher(results: StubPlaceSearcher.fixedPlaces, error: nil, delay: delay)
         }
         return MapKitPlaceSearcher()
     }
@@ -322,14 +360,17 @@ private struct FeedView: View {
     private let entries = FeedEntry.samples
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openURL) private var openURL
     @AppStorage(SalioAppearance.storageKey) private var appearance: SalioAppearance = .mistGlass
     @State private var selection: Selection?
     @State private var compactColumn: NavigationSplitViewColumn = .detail
     @State private var search = SearchModel(searcher: SearchModel.liveSearcher())
     @State private var showsProfile = false
-    @State private var seenKinds: Set<String> = []
-    @State private var countedKinds: Set<String> = []
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var seenKinds: [String: Preferences.Period] = [:]
+    @State private var openedKinds: Set<String> = []
     /// The kinds of place saved in Profile; empty means every kind.
     @State private var savedKinds: [String] = []
     /// Kinds chosen on the feed for this session only, or nil to follow `savedKinds`.
@@ -343,6 +384,7 @@ private struct FeedView: View {
     @State private var featuredCardRipple = 0
     @State private var mapCardRipple = 0
     @State private var compactFeedWidth: CGFloat?
+    @State private var hasRoomForPair = false
     /// Width from the window's leading edge to the Duo fold, so the inner display splits like an open book.
     @State private var foldOffset: CGFloat?
 
@@ -352,6 +394,11 @@ private struct FeedView: View {
 
     private var activeKinds: [String] {
         sessionKinds ?? savedKinds
+    }
+
+    private var pairsResults: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && verticalSizeClass == .compact && foldOffset == nil
+            && hasRoomForPair && !dynamicTypeSize.isAccessibilitySize
     }
 
     private var selectedSample: FeedEntry? {
@@ -411,6 +458,7 @@ private struct FeedView: View {
                         savedKinds = []
                         sessionKinds = nil
                         seenKinds.removeAll()
+                        openedKinds.removeAll()
                         if search.isNearbyResults { Task { await reloadNearby() } }
                     },
                     onSetUpAgain: { showsProfile = false }
@@ -436,11 +484,16 @@ private struct FeedView: View {
         .onChange(of: selection) {
             syncRailCamera()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            finishNearbyVisit()
+        }
     }
+
+    private var showsResultsMap: Bool { showMap && search.status == .results }
 
     private var feedPage: some View {
         Group {
-            if showMap, search.status == .results {
+            if showsResultsMap {
                 placesMap
                     .safeAreaInset(edge: .bottom) {
                         if let place = selectedLive {
@@ -468,7 +521,7 @@ private struct FeedView: View {
                     Button("Refresh nearby", systemImage: "arrow.clockwise") {
                         Task { await locate(initial: false) }
                     }
-                    .disabled(locating || search.status == .searching)
+                    .disabled(locating || search.status == .searching || search.refresh == .updating)
                     .accessibilityIdentifier("refresh-nearby")
                 }
                 if search.status == .results {
@@ -569,12 +622,13 @@ private struct FeedView: View {
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 20)
-            .frame(maxWidth: horizontalSizeClass == .regular ? (compactFeedWidth ?? 382) : .infinity)
+            .frame(maxWidth: horizontalSizeClass == .regular && !pairsResults ? (compactFeedWidth ?? 382) : .infinity)
             .frame(maxWidth: .infinity)
         }
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
+            hasRoomForPair = width >= 600
             if horizontalSizeClass == .compact, width > 0 {
                 compactFeedWidth = width
             }
@@ -650,24 +704,47 @@ private struct FeedView: View {
                 AsciiLoader(
                     palette: palette,
                     label: "Finding places",
-                    words: ["Rummaging…", "Moseying…", "Sniffing around…", "Scouting…", "Meandering…", "Foraging…", "Pondering…", "Gallivanting…"]
+                    words: ["Sniffing around…", "Rummaging…", "Moseying…", "Scouting…", "Meandering…", "Foraging…", "Pondering…", "Gallivanting…"]
                 )
             }
         case .results:
             VStack(alignment: .leading, spacing: 10) {
-                Text("Results")
-                    .font(.caption.weight(.semibold))
-                    .textCase(.uppercase)
-                    .foregroundStyle(palette.muted)
-                    .padding(.horizontal, 4)
+                Group {
+                    if search.refresh == .updating {
+                        // The old rows stay put; the loader says new ones are on the way.
+                        AsciiLoader(
+                            palette: palette,
+                            label: search.refresh.rawValue,
+                            words: ["Sniffing around…", "Reshuffling…", "Rummaging…", "Tidying up…", "Rethinking…"]
+                        )
+                    } else {
+                        Text(search.refresh.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .textCase(.uppercase)
+                            .foregroundStyle(palette.muted)
+                    }
+                }
+                .padding(.horizontal, 4)
 
                 if let featured = search.results.first {
-                    featuredLiveRow(featured)
-                        .onScrollVisibilityChange { if $0 { saw(featured) } }
+                    liveRow(featured, featured: true)
                 }
 
                 let remaining = Array(search.results.dropFirst())
-                if !remaining.isEmpty {
+                if pairsResults, !remaining.isEmpty {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        ForEach(remaining) { place in
+                            liveRow(place)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .background(palette.card, in: RoundedRectangle(cornerRadius: 16))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 16).strokeBorder(palette.border, lineWidth: 1)
+                                        .allowsHitTesting(false)
+                                }
+                        }
+                    }
+                } else if !remaining.isEmpty {
                     VStack(spacing: 0) {
                         ForEach(Array(remaining.enumerated()), id: \.element.id) { index, place in
                             if index > 0 {
@@ -675,7 +752,6 @@ private struct FeedView: View {
                                     .padding(.leading, 16)
                             }
                             liveRow(place)
-                                .onScrollVisibilityChange { if $0 { saw(place) } }
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 6)
                         }
@@ -687,6 +763,8 @@ private struct FeedView: View {
                     )
                 }
             }
+            .id(search.displayedRequest)
+            .id(scenePhase == .background)
         case .empty:
             statusCard {
                 if search.isNearbyResults, !activeKinds.isEmpty {
@@ -774,37 +852,27 @@ private struct FeedView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func featuredLiveRow(_ place: LivePlace) -> some View {
+    private func liveRow(_ place: LivePlace, featured: Bool = false) -> some View {
         let selected = selection == .live(place.id)
         return Button {
             select(place)
-            featuredCardRipple += 1
+            if featured { featuredCardRipple += 1 }
         } label: {
-            FrostedGlassCard(
-                palette: palette,
-                seedKey: place.id,
-                salt: 7,
-                rippleTrigger: featuredCardRipple
-            ) {
-                livePlaceContent(place, featured: true)
+            if featured {
+                FrostedGlassCard(palette: palette, seedKey: place.id, salt: 7, rippleTrigger: featuredCardRipple) {
+                    livePlaceContent(place, featured: true)
+                }
+            } else {
+                livePlaceContent(place, featured: false)
+                    .padding(.vertical, 6)
             }
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(place.id)
         .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func liveRow(_ place: LivePlace) -> some View {
-        let selected = selection == .live(place.id)
-        return Button {
-            select(place)
-        } label: {
-            livePlaceContent(place, featured: false)
-                .padding(.vertical, 6)
+        .onScrollVisibilityChange { [request = search.displayedRequest] visible in
+            if visible { saw(place, in: request) }
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(place.id)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     /// The feed number is the map pin number, so a row and its pin share one label.
@@ -855,13 +923,15 @@ private struct FeedView: View {
     private var placeContext: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                railMap
-                    .frame(height: foldOffset == nil ? 180 : 240)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(palette.border, lineWidth: 1)
-                    )
+                if foldOffset == nil || !showsResultsMap {
+                    railMap
+                        .frame(height: foldOffset == nil ? 180 : 240)
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(palette.border, lineWidth: 1)
+                        )
+                }
 
                 if selectedSample != nil || selectedLive != nil {
                     Group {
@@ -1072,40 +1142,48 @@ private struct FeedView: View {
         )
     }
 
-    private func saw(_ place: LivePlace) {
-        guard search.isNearbyResults, let kind = Preferences.kind(of: place) else { return }
-        seenKinds.insert(kind)
+    private func saw(_ place: LivePlace, in request: Int) {
+        guard scenePhase != .background, request == search.displayedRequest, search.status == .results, search.isNearbyResults,
+              let kind = Preferences.kind(of: place), seenKinds[kind] == nil else { return }
+        seenKinds[kind] = .current
     }
 
     private func select(_ place: LivePlace) {
+        guard selection != .live(place.id) else { return }
         selection = .live(place.id)
         recordInterest(in: place)
     }
 
     private func recordInterest(in place: LivePlace) {
-        record(opened: Preferences.kind(of: place))
+        guard let kind = Preferences.kind(of: place) else { return }
+        openedKinds.insert(kind)
+        updatePreferences { $0.record(.opened, for: kind, during: .current) }
     }
 
-    private func record(opened: String?) {
-        let passed = seenKinds.subtracting(countedKinds)
-        guard opened != nil || !passed.isEmpty, let context = try? profileContainer.get().mainContext else { return }
+    private func updatePreferences(_ update: (Preferences) -> Void) {
+        guard let context = try? profileContainer.get().mainContext else { return }
         do {
             let existing = try context.fetch(FetchDescriptor<Preferences>()).first
             let preferences = existing ?? Preferences()
             if existing == nil { context.insert(preferences) }
-            preferences.record(opened: opened, passed: passed, during: .current)
+            update(preferences)
             try context.save()
-            countedKinds.formUnion(passed)
-            if let opened { countedKinds.insert(opened) }
         } catch {
             context.rollback() // Learning is optional; a storage failure must not block opening a place.
         }
     }
 
     private func finishNearbyVisit() {
-        record(opened: nil)
+        let passed = seenKinds.filter { !openedKinds.contains($0.key) }
+        if !passed.isEmpty {
+            updatePreferences { preferences in
+                for (kind, period) in passed {
+                    preferences.record(.passed, for: kind, during: period)
+                }
+            }
+        }
         seenKinds.removeAll()
-        countedKinds.removeAll()
+        openedKinds.removeAll()
     }
 
     private func openInMaps(name: String, coordinate: CLLocationCoordinate2D) {
@@ -1124,7 +1202,18 @@ private struct FeedView: View {
         let searchCount = search.searchCount
         locating = true
         defer { locating = false }
-        center = await currentLocation()
+        // A location that never arrives (an unanswered prompt, no fix) counts as none after
+        // `locationTimeout`, so neither the opening nor the feed's loader waits forever.
+        center = await withTaskGroup(of: CLLocationCoordinate2D?.self) { group in
+            group.addTask { await currentLocation() }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(Self.locationTimeout))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
         guard !Task.isCancelled else { return }
         didLocate = true
         guard let center, search.searchCount == searchCount, !initial || searchCount == 0 else { return }
@@ -1140,10 +1229,11 @@ private struct FeedView: View {
     }
 
     private func loadNearby(near center: CLLocationCoordinate2D) async {
-        guard search.status != .searching else { return }
-        finishNearbyVisit()
-        let preferences = try? profileContainer.get().mainContext.fetch(FetchDescriptor<Preferences>()).first
-        await search.loadNearby(near: center, kinds: activeKinds, preferences: preferences)
+        await search.loadNearby(near: center, kinds: activeKinds) {
+            // Only the winning response ends the previous visit and ranks its replacement.
+            finishNearbyVisit()
+            return try? profileContainer.get().mainContext.fetch(FetchDescriptor<Preferences>()).first
+        }
     }
 
     /// Shows these kinds for this session only; the saved choice in Profile stays as it is.
@@ -1181,9 +1271,15 @@ private struct FeedView: View {
         .disabled(search.status == .searching || locating)
     }
 
+    private static let locationTimeout: TimeInterval = 12
+
     private func currentLocation() async -> CLLocationCoordinate2D? {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("-SALIOStubLocationNever") {
+            try? await Task.sleep(for: .seconds(3600))
+            return nil
+        }
         if arguments.contains("-SALIOStubLocation") {
             return StubPlaceSearcher.fixedPlaces[0].coordinate
         }

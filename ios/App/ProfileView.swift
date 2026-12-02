@@ -56,14 +56,12 @@ final class Preferences {
         var phrase: String { self == .night ? "at night" : "in the \(rawValue)" }
     }
 
-    func record(opened: String?, passed: Set<String>, during period: Period) {
+    enum Signal: Int { case opened = 6, passed = -1 }
+
+    func record(_ signal: Signal, for kind: String, during period: Period) {
         var scores = nearbyScores ?? [:]
-        func add(_ points: Int, to kind: String) {
-            let key = "\(kind):\(period.rawValue)"
-            scores[key] = min(30, max(-30, (scores[key] ?? 0) + points))
-        }
-        for kind in passed where kind != opened { add(-1, to: kind) }
-        if let opened { add(6, to: opened) }
+        let key = "\(kind):\(period.rawValue)"
+        scores[key] = min(30, max(-30, (scores[key] ?? 0) + signal.rawValue))
         nearbyScores = scores
     }
 

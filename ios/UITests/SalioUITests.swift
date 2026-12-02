@@ -2,6 +2,30 @@ import XCTest
 
 @MainActor
 final class SalioUITests: XCTestCase {
+    #if compiler(>=6.4.2)
+    func testOpenDuoShowsOneMapOnEitherPage() throws {
+        guard #available(iOS 27.3, *), let hinge = XCUIDevice.shared.hinge else { throw XCTSkip("Requires a Duo hinge") }
+        let originalAngle = hinge.angle
+        defer { hinge.angle = originalAngle }
+        let app = storedApp(arguments: ["-SALIOStubSearch", "-SALIOStubLocation"])
+        app.launch()
+        let cinema = app.buttons["stub-cinema"]
+        XCTAssertTrue(cinema.waitForExistence(timeout: 10))
+        hinge.angle = .pi
+        XCTAssertTrue(app.navigationBars["Timing"].waitForExistence(timeout: 10))
+        app.buttons["show-map"].tap()
+        let pin = app.buttons["pin-stub-cinema"]
+        XCTAssertTrue(pin.waitForExistence(timeout: 5))
+        pin.tap()
+        let companionPin = app.buttons["rail-pin-stub-cinema"]
+        XCTAssertFalse(companionPin.exists)
+        XCTAssertTrue(app.buttons["Open in Maps"].exists)
+        app.buttons["show-list"].tap()
+        XCTAssertTrue(companionPin.waitForExistence(timeout: 5))
+        XCTAssertTrue(cinema.isSelected)
+    }
+    #endif
+
     func testNearbySharesPlacesAndSelectionWithMapWithoutFetchingAgain() {
         let app = launch(arguments: ["-SALIOStubSearch", "-SALIOStubLocation", "-SALIOShowSearchCount"])
         let cafe = app.buttons["stub-cafe"]
@@ -203,6 +227,30 @@ final class SalioUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Reset preferences"].exists)
     }
 
+    func testRepeatedSelectionIsNotExtraInterestAndBrowsingSurvivesBackground() {
+        continueAfterFailure = false
+        let app = storedApp(arguments: ["-SALIOStubSearch", "-SALIOStubLocation", "-SALIOShowSearchCount"])
+        app.launch()
+        let cinema = app.buttons["stub-cinema"], cafe = app.buttons["stub-cafe"]
+        XCTAssertTrue(cinema.waitForExistence(timeout: 10))
+        cinema.tap()
+        cinema.tap()
+        cafe.tap()
+        for count in 2...3 {
+            app.buttons["refresh-nearby"].tap()
+            XCTAssertTrue(app.staticTexts["Searches: \(count)"].waitForExistence(timeout: 10))
+            XCTAssertLessThan(cafe.frame.minY, cinema.frame.minY) // Equal interest: distance breaks the tie.
+        }
+        XCTAssertTrue(app.buttons["stub-restaurant"].isHittable)
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
+        app.terminate()
+        app.launch()
+        app.buttons["Profile"].tap()
+        app.swipeUp()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Restaurants · passed over")).firstMatch.waitForExistence(timeout: 5))
+    }
+
     func testLearningSurvivesRelaunchAndResetRestoresDistanceOrder() {
         continueAfterFailure = false
         let app = storedApp(arguments: ["-SALIOStubSearch", "-SALIOStubLocation"])
@@ -314,6 +362,43 @@ final class SalioUITests: XCTestCase {
 
         XCTAssertTrue(app.staticTexts["Can’t search right now. Try again."].waitForExistence(timeout: 15))
         XCTAssertEqual(searchCount(in: app), 1)
+    }
+
+    func testOpeningHoldsThroughASlowFirstLoadAndOpensWhenItLands() {
+        // The stub takes 12s, past the old 2s cap and two 5s variations.
+        let app = launch(arguments: ["-SALIOStubSearch", "-SALIOStubLocation", "-SALIOShowSearchCount",
+                                     "-SALIOStubSearchDelay", "12", "-SALIOShowOpening"])
+        let opening = app.otherElements["salio-opening"]
+        XCTAssertTrue(opening.waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 7)
+        XCTAssertTrue(opening.exists)
+        XCTAssertFalse(app.buttons["stub-cafe"].exists)
+
+        XCTAssertTrue(app.buttons["stub-cafe"].waitForExistence(timeout: 15))
+        XCTAssertTrue(opening.waitForNonExistence(timeout: 2))
+        XCTAssertEqual(searchCount(in: app), 1)
+    }
+
+    func testTappingTheOpeningReleasesItDuringASlowFirstLoad() {
+        let app = launch(arguments: ["-SALIOStubSearch", "-SALIOStubLocation",
+                                     "-SALIOStubSearchDelay", "60", "-SALIOShowOpening"])
+        let opening = app.otherElements["salio-opening"]
+        XCTAssertTrue(opening.waitForExistence(timeout: 5))
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(opening.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(searchField(in: app).exists)
+        XCTAssertFalse(app.buttons["stub-cafe"].exists)
+    }
+
+    func testOpeningReleasesWhenLocationNeverArrives() {
+        let app = launch(arguments: ["-SALIOStubSearch", "-SALIOStubLocationNever", "-SALIOShowOpening"])
+        let opening = app.otherElements["salio-opening"]
+        XCTAssertTrue(opening.waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 6)
+        XCTAssertTrue(opening.exists)
+        // After the 12s location timeout it bursts and fades onto the no-location feed.
+        XCTAssertTrue(opening.waitForNonExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["turn-on-location"].waitForExistence(timeout: 5))
     }
 
     private func launch(arguments: [String]) -> XCUIApplication {

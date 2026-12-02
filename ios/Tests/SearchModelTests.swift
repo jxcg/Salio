@@ -4,6 +4,56 @@ import XCTest
 
 @MainActor
 final class SearchModelTests: XCTestCase {
+    func testReloadRetainsResultsUntilLatestNearbyResponse() async {
+        struct ControlledSearch: PlaceSearching {
+            typealias Reply = CheckedContinuation<[LivePlace], any Error>
+            let requests: AsyncStream<Reply>.Continuation
+
+            func search(_ request: PlaceRequest) async throws -> [LivePlace] {
+                try await withCheckedThrowingContinuation { requests.yield($0) }
+            }
+        }
+        let (requests, sender) = AsyncStream<ControlledSearch.Reply>.makeStream()
+        var replies = requests.makeAsyncIterator()
+        let model = SearchModel(searcher: ControlledSearch(requests: sender))
+        let cafe = StubPlaceSearcher.fixedPlaces[0]
+        let cinema = StubPlaceSearcher.fixedPlaces[1]
+        let history = Preferences()
+        history.record(.opened, for: "Film", during: .morning)
+        func load(_ kinds: [String]) -> Task<Void, Never> {
+            Task { await model.loadNearby(near: cafe.coordinate, kinds: kinds, during: .morning) { history } }
+        }
+
+        let initial = load([])
+        await replies.next()?.resume(returning: [cafe, cinema])
+        await initial.value
+
+        let film = load(["Film"])
+        let lateReply = await replies.next()
+        XCTAssertEqual(model.status, .results)
+        XCTAssertEqual(model.refresh, .updating)
+        XCTAssertEqual(model.results, [cinema, cafe])
+        XCTAssertNotNil(model.rankingReasons[cinema.id])
+
+        let restaurants = load(["Restaurants"])
+        await replies.next()?.resume(throwing: URLError(.notConnectedToInternet))
+        await restaurants.value
+        lateReply?.resume(returning: [StubPlaceSearcher.fixedPlaces[1]])
+        await film.value
+        XCTAssertEqual(model.refresh, .failed)
+        XCTAssertEqual(model.status, .results)
+        XCTAssertEqual(model.results, [cinema, cafe])
+        XCTAssertNotNil(model.rankingReasons[cinema.id])
+
+        let retry = load(["Restaurants"])
+        await replies.next()?.resume(returning: [])
+        await retry.value
+        XCTAssertEqual(model.refresh, .idle)
+        XCTAssertEqual(model.status, .empty)
+        XCTAssertTrue(model.results.isEmpty)
+        XCTAssertTrue(model.rankingReasons.isEmpty)
+    }
+
     func testSubmitNonEmptyQueryRunsOneSearchAndShowsFixedResults() async throws {
         let model = SearchModel(searcher: StubPlaceSearcher(results: StubPlaceSearcher.fixedPlaces))
         model.query = "coffee"
@@ -65,19 +115,19 @@ final class SearchModelTests: XCTestCase {
         let model = SearchModel(searcher: StubPlaceSearcher(results: places))
         let history = Preferences()
         let center = places[0].coordinate
-        history.record(opened: "Film", passed: ["Film"], during: .evening)
-        await model.loadNearby(near: center, kinds: [], preferences: history, during: .evening)
+        history.record(.opened, for: "Film", during: .evening)
+        await model.loadNearby(near: center, kinds: [], during: .evening) { history }
         XCTAssertEqual(model.results, places.reversed())
         XCTAssertNotNil(model.rankingReasons[places[1].id])
-        await model.loadNearby(near: center, kinds: ["Cafés and bakeries"], preferences: history, during: .evening)
+        await model.loadNearby(near: center, kinds: ["Cafés and bakeries"], during: .evening) { history }
         XCTAssertEqual(model.results, [places[0]])
 
-        for _ in 0..<2 { history.record(opened: nil, passed: ["Cafés and bakeries"], during: .morning) }
-        await model.loadNearby(near: center, kinds: [], preferences: history, during: .morning)
+        for _ in 0..<2 { history.record(.passed, for: "Cafés and bakeries", during: .morning) }
+        await model.loadNearby(near: center, kinds: [], during: .morning) { history }
         XCTAssertEqual(model.results, places)
         XCTAssertTrue(model.rankingReasons.isEmpty)
-        history.record(opened: nil, passed: ["Cafés and bakeries"], during: .morning)
-        await model.loadNearby(near: center, kinds: [], preferences: history, during: .morning)
+        history.record(.passed, for: "Cafés and bakeries", during: .morning)
+        await model.loadNearby(near: center, kinds: [], during: .morning) { history }
         XCTAssertEqual(model.results, places.reversed())
     }
 
@@ -114,5 +164,27 @@ final class SearchModelTests: XCTestCase {
 
         XCTAssertEqual(model.searchCount, 1)
         XCTAssertEqual(model.status, .failed)
+    }
+
+    func testOpeningVariesEveryFiveSecondsAndMorphsWithoutJumping() {
+        XCTAssertEqual(SalioOpening.variation(after: 0).epoch, 0)
+        XCTAssertEqual(SalioOpening.variation(after: 4.99).epoch, 0)
+        XCTAssertEqual(SalioOpening.variation(after: 4.99).morph, 1)
+        // A new variation starts fully at the old one and morphs in over 0.8s.
+        XCTAssertEqual(SalioOpening.variation(after: 5).epoch, 1)
+        XCTAssertEqual(SalioOpening.variation(after: 5).morph, 0, accuracy: 1e-9)
+        XCTAssertEqual(SalioOpening.variation(after: 5.4).morph, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(SalioOpening.variation(after: 6).morph, 1)
+        XCTAssertEqual(SalioOpening.variation(after: 12.6).epoch, 2)
+
+        for seed in [UInt64(0), 1, 42, .max] {
+            for count in [3, 5] {
+                for epoch in 1...12 {
+                    XCTAssertNotEqual(SalioOpening.pick(epoch, of: count, seed: seed),
+                                      SalioOpening.pick(epoch - 1, of: count, seed: seed))
+                    XCTAssertTrue((0..<count).contains(SalioOpening.pick(epoch, of: count, seed: seed)))
+                }
+            }
+        }
     }
 }
