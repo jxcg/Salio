@@ -4,6 +4,50 @@ import XCTest
 
 @MainActor
 final class SearchModelTests: XCTestCase {
+    func testReloadRetainsResultsUntilLatestNearbyResponse() async {
+        struct ControlledSearch: PlaceSearching {
+            typealias Reply = CheckedContinuation<[LivePlace], any Error>
+            let requests: AsyncStream<Reply>.Continuation
+
+            func search(_ request: PlaceRequest) async throws -> [LivePlace] {
+                try await withCheckedThrowingContinuation { requests.yield($0) }
+            }
+        }
+        let (requests, sender) = AsyncStream<ControlledSearch.Reply>.makeStream()
+        var replies = requests.makeAsyncIterator()
+        let model = SearchModel(searcher: ControlledSearch(requests: sender))
+        let cafe = StubPlaceSearcher.fixedPlaces[0]
+        func load(_ kinds: [String]) -> Task<Void, Never> {
+            Task { await model.loadNearby(near: cafe.coordinate, kinds: kinds) }
+        }
+
+        let initial = load([])
+        await replies.next()?.resume(returning: [cafe])
+        await initial.value
+
+        let film = load(["Film"])
+        let lateReply = await replies.next()
+        XCTAssertEqual(model.status, .results)
+        XCTAssertEqual(model.refresh, .updating)
+        XCTAssertEqual(model.results, [cafe])
+
+        let restaurants = load(["Restaurants"])
+        await replies.next()?.resume(throwing: URLError(.notConnectedToInternet))
+        await restaurants.value
+        lateReply?.resume(returning: [StubPlaceSearcher.fixedPlaces[1]])
+        await film.value
+        XCTAssertEqual(model.refresh, .failed)
+        XCTAssertEqual(model.status, .results)
+        XCTAssertEqual(model.results, [cafe])
+
+        let retry = load(["Restaurants"])
+        await replies.next()?.resume(returning: [])
+        await retry.value
+        XCTAssertEqual(model.refresh, .idle)
+        XCTAssertEqual(model.status, .empty)
+        XCTAssertTrue(model.results.isEmpty)
+    }
+
     func testSubmitNonEmptyQueryRunsOneSearchAndShowsFixedResults() async throws {
         let model = SearchModel(searcher: StubPlaceSearcher(results: StubPlaceSearcher.fixedPlaces))
         model.query = "coffee"

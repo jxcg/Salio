@@ -396,22 +396,23 @@ struct AsciiLoader: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var startedAt = Date.now
     private static let cells = 6
     private static let interval = 0.14
     private static let ticksPerWord = 13
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: Self.interval)) { timeline in
-            let tick = Int(timeline.date.timeIntervalSinceReferenceDate / Self.interval)
+        TimelineView(.periodic(from: startedAt, by: Self.interval)) { timeline in
+            let tick = Int(max(0, timeline.date.timeIntervalSince(startedAt)) / Self.interval)
             HStack(spacing: 10) {
-                Text(Self.frame(reduceMotion ? 2 : tick))
-                    .font(.system(.subheadline, design: .monospaced))
-                    .foregroundStyle(palette.signal)
                 Text(words[(tick / Self.ticksPerWord) % words.count])
                     .font(.subheadline)
                     .foregroundStyle(palette.muted)
                     .lineLimit(1)
                     .contentTransition(.opacity)
+                Text(Self.frame(reduceMotion ? 2 : tick))
+                    .font(.system(.subheadline, design: .monospaced))
+                    .foregroundStyle(palette.signal)
             }
         }
         .accessibilityElement(children: .ignore)
