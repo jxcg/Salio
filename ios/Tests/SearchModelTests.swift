@@ -17,19 +17,23 @@ final class SearchModelTests: XCTestCase {
         var replies = requests.makeAsyncIterator()
         let model = SearchModel(searcher: ControlledSearch(requests: sender))
         let cafe = StubPlaceSearcher.fixedPlaces[0]
+        let cinema = StubPlaceSearcher.fixedPlaces[1]
+        let history = Preferences()
+        history.record(.opened, for: "Film", during: .morning)
         func load(_ kinds: [String]) -> Task<Void, Never> {
-            Task { await model.loadNearby(near: cafe.coordinate, kinds: kinds) }
+            Task { await model.loadNearby(near: cafe.coordinate, kinds: kinds, during: .morning) { history } }
         }
 
         let initial = load([])
-        await replies.next()?.resume(returning: [cafe])
+        await replies.next()?.resume(returning: [cafe, cinema])
         await initial.value
 
         let film = load(["Film"])
         let lateReply = await replies.next()
         XCTAssertEqual(model.status, .results)
         XCTAssertEqual(model.refresh, .updating)
-        XCTAssertEqual(model.results, [cafe])
+        XCTAssertEqual(model.results, [cinema, cafe])
+        XCTAssertNotNil(model.rankingReasons[cinema.id])
 
         let restaurants = load(["Restaurants"])
         await replies.next()?.resume(throwing: URLError(.notConnectedToInternet))
@@ -38,7 +42,8 @@ final class SearchModelTests: XCTestCase {
         await film.value
         XCTAssertEqual(model.refresh, .failed)
         XCTAssertEqual(model.status, .results)
-        XCTAssertEqual(model.results, [cafe])
+        XCTAssertEqual(model.results, [cinema, cafe])
+        XCTAssertNotNil(model.rankingReasons[cinema.id])
 
         let retry = load(["Restaurants"])
         await replies.next()?.resume(returning: [])
@@ -46,6 +51,7 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(model.refresh, .idle)
         XCTAssertEqual(model.status, .empty)
         XCTAssertTrue(model.results.isEmpty)
+        XCTAssertTrue(model.rankingReasons.isEmpty)
     }
 
     func testSubmitNonEmptyQueryRunsOneSearchAndShowsFixedResults() async throws {
@@ -102,6 +108,27 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(model.results, original)
         XCTAssertFalse(model.isNearbyResults)
         XCTAssertEqual(model.searchCount, 5)
+    }
+
+    func testNearbyLearnsByTimeWithoutChangingTheFilter() async {
+        let places = Array(StubPlaceSearcher.fixedPlaces.prefix(2))
+        let model = SearchModel(searcher: StubPlaceSearcher(results: places))
+        let history = Preferences()
+        let center = places[0].coordinate
+        history.record(.opened, for: "Film", during: .evening)
+        await model.loadNearby(near: center, kinds: [], during: .evening) { history }
+        XCTAssertEqual(model.results, places.reversed())
+        XCTAssertNotNil(model.rankingReasons[places[1].id])
+        await model.loadNearby(near: center, kinds: ["Cafés and bakeries"], during: .evening) { history }
+        XCTAssertEqual(model.results, [places[0]])
+
+        for _ in 0..<2 { history.record(.passed, for: "Cafés and bakeries", during: .morning) }
+        await model.loadNearby(near: center, kinds: [], during: .morning) { history }
+        XCTAssertEqual(model.results, places)
+        XCTAssertTrue(model.rankingReasons.isEmpty)
+        history.record(.passed, for: "Cafés and bakeries", during: .morning)
+        await model.loadNearby(near: center, kinds: [], during: .morning) { history }
+        XCTAssertEqual(model.results, places.reversed())
     }
 
     func testSavedInterestsFromBeforeKindsStillWork() {

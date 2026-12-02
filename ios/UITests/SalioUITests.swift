@@ -227,6 +227,56 @@ final class SalioUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Reset preferences"].exists)
     }
 
+    func testRepeatedSelectionIsNotExtraInterestAndBrowsingSurvivesBackground() {
+        continueAfterFailure = false
+        let app = storedApp(arguments: ["-SALIOStubSearch", "-SALIOStubLocation", "-SALIOShowSearchCount"])
+        app.launch()
+        let cinema = app.buttons["stub-cinema"], cafe = app.buttons["stub-cafe"]
+        XCTAssertTrue(cinema.waitForExistence(timeout: 10))
+        cinema.tap()
+        cinema.tap()
+        cafe.tap()
+        for count in 2...3 {
+            app.buttons["refresh-nearby"].tap()
+            XCTAssertTrue(app.staticTexts["Searches: \(count)"].waitForExistence(timeout: 10))
+            XCTAssertLessThan(cafe.frame.minY, cinema.frame.minY) // Equal interest: distance breaks the tie.
+        }
+        XCTAssertTrue(app.buttons["stub-restaurant"].isHittable)
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
+        app.terminate()
+        app.launch()
+        app.buttons["Profile"].tap()
+        app.swipeUp()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Restaurants · passed over")).firstMatch.waitForExistence(timeout: 5))
+    }
+
+    func testLearningSurvivesRelaunchAndResetRestoresDistanceOrder() {
+        continueAfterFailure = false
+        let app = storedApp(arguments: ["-SALIOStubSearch", "-SALIOStubLocation"])
+        app.launch()
+        let cinema = app.buttons["stub-cinema"]
+        let cafe = app.buttons["stub-cafe"]
+        XCTAssertTrue(cinema.waitForExistence(timeout: 10))
+        XCTAssertLessThan(cafe.frame.minY, cinema.frame.minY)
+        cinema.tap()
+        XCTAssertLessThan(cafe.frame.minY, cinema.frame.minY)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(cinema.waitForExistence(timeout: 10))
+        XCTAssertLessThan(cinema.frame.minY, cafe.frame.minY)
+        XCTAssertTrue(cinema.label.contains("You’ve chosen"))
+        app.buttons["Profile"].tap()
+        app.swipeUp()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Film · chosen")).firstMatch.exists)
+        app.buttons["Reset preferences"].tap()
+        app.alerts.buttons["Reset"].tap()
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(cafe.waitForExistence(timeout: 10))
+        XCTAssertLessThan(cafe.frame.minY, cinema.frame.minY)
+        XCTAssertFalse(cinema.label.contains("You’ve chosen"))
+    }
+
     func testThemeChoicePersistsAcrossRelaunches() {
         continueAfterFailure = false
         let app = storedApp(arguments: ["-SALIOStubSearch", "-SALIOStubLocation"])
