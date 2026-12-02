@@ -2,6 +2,30 @@ import XCTest
 
 @MainActor
 final class SalioUITests: XCTestCase {
+    #if compiler(>=6.4.2)
+    func testOpenDuoShowsOneMapOnEitherPage() throws {
+        guard #available(iOS 27.3, *), let hinge = XCUIDevice.shared.hinge else { throw XCTSkip("Requires a Duo hinge") }
+        let originalAngle = hinge.angle
+        defer { hinge.angle = originalAngle }
+        let app = storedApp(arguments: ["-SALIOStubSearch", "-SALIOStubLocation"])
+        app.launch()
+        let cinema = app.buttons["stub-cinema"]
+        XCTAssertTrue(cinema.waitForExistence(timeout: 10))
+        hinge.angle = .pi
+        XCTAssertTrue(app.navigationBars["Timing"].waitForExistence(timeout: 10))
+        app.buttons["show-map"].tap()
+        let pin = app.buttons["pin-stub-cinema"]
+        XCTAssertTrue(pin.waitForExistence(timeout: 5))
+        pin.tap()
+        let companionPin = app.buttons["rail-pin-stub-cinema"]
+        XCTAssertFalse(companionPin.exists)
+        XCTAssertTrue(app.buttons["Open in Maps"].exists)
+        app.buttons["show-list"].tap()
+        XCTAssertTrue(companionPin.waitForExistence(timeout: 5))
+        XCTAssertTrue(cinema.isSelected)
+    }
+    #endif
+
     func testNearbySharesPlacesAndSelectionWithMapWithoutFetchingAgain() {
         let app = launch(arguments: ["-SALIOStubSearch", "-SALIOStubLocation", "-SALIOShowSearchCount"])
         let cafe = app.buttons["stub-cafe"]
