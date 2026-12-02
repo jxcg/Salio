@@ -136,12 +136,15 @@ struct RefractedReticleSurface: View {
     let rippleOrigin: CGPoint?
     var seed: Int = 0
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var isRippling = false
 
-    private static let rippleDuration: TimeInterval = 0.62
+    private static let rippleDuration: TimeInterval = 0.8
+    /// The echo ring sets off this far into the ripple, so the two read as one splash.
+    private static let echoDelay = 0.22
 
     private var allowsRefraction: Bool {
         !reduceMotion && !voiceOver && contrast != .increased
@@ -154,27 +157,41 @@ struct RefractedReticleSurface: View {
                 let progress = isRippling ? rippleProgress(at: timeline.date) : nil
                 let active = allowsRefraction && progress != nil
                 let t = progress ?? 0
-                let eased = 1 - pow(1 - t, 3)
-                let maxRadius = hypot(size.width, size.height) * 0.95
                 let origin = rippleOrigin.map {
                     CGPoint(
                         x: min(max($0.x, size.width * 0.08), size.width * 0.92),
                         y: min(max($0.y, size.height * 0.08), size.height * 0.92)
                     )
                 } ?? CGPoint(x: size.width * 0.55, y: size.height * 0.48)
-                let strength = active ? Float(sin(t * .pi)) : 0
+                let reach = hypot(max(origin.x, size.width - origin.x), max(origin.y, size.height - origin.y))
+                let radius = (1 - pow(1 - t, 2)) * reach
+                let strength = active ? Float(0.6 * sin(t * .pi)) : 0
+                let echo = max(0, t - Self.echoDelay) / (1 - Self.echoDelay)
 
                 // Equatable so ripple frames reuse the drawn reticle instead of redrawing it.
-                ReticleCanvas(palette: palette, seed: seed, showsReticle: contrast != .increased)
-                    .equatable()
+                ZStack {
+                    ReticleCanvas(palette: palette, seed: seed, showsReticle: contrast != .increased)
+                        .equatable()
+                    if active && echo > 0 {
+                        let radius = (1 - pow(1 - echo, 2)) * reach * 0.75
+                        let echoColor = colorScheme == .dark ? palette.signal : Color.white
+                        RadialGradient(
+                            colors: [.clear, echoColor.opacity(0.04 * sin(echo * .pi)), .clear],
+                            center: UnitPoint(x: origin.x / max(1, size.width), y: origin.y / max(1, size.height)),
+                            startRadius: max(0, radius - 12), endRadius: radius + 12
+                        )
+                    }
+                }
                     .layerEffect(
                         ShaderLibrary.frostedRefraction(
                             .float2(origin),
-                            .float(Float(eased * maxRadius)),
-                            .float(34),
+                            .float(Float(radius)),
+                            .float(40),
                             .float(strength),
-                            .float(2.6),
-                            .float(1)
+                            .float(1.8),
+                            .float(1.6),
+                            // On pale cards the contrast rim reads as a shadow; keep only the glass.
+                            .float(colorScheme == .dark ? 0.16 : 0)
                         ),
                         maxSampleOffset: CGSize(width: 20, height: 20),
                         isEnabled: active
@@ -188,7 +205,7 @@ struct RefractedReticleSurface: View {
             }
             isRippling = true
             do {
-                try await Task.sleep(for: .milliseconds(650))
+                try await Task.sleep(for: .seconds(Self.rippleDuration + 0.03))
                 isRippling = false
             } catch {
                 // Newer ripple or view dismissal cancels the pending stop cleanly.
@@ -330,6 +347,7 @@ struct FrostedGlassCard<Content: View>: View {
 
     @State private var rippleStart: Date?
     @State private var rippleOrigin: CGPoint?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         content()
@@ -359,6 +377,13 @@ struct FrostedGlassCard<Content: View>: View {
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .strokeBorder(palette.border, lineWidth: 1)
             )
+            // The card gives under the tap and springs back as the ripple leaves.
+            .keyframeAnimator(initialValue: 1.0, trigger: rippleStart) { card, scale in
+                card.scaleEffect(reduceMotion ? 1 : scale)
+            } keyframes: { _ in
+                CubicKeyframe(0.97, duration: 0.09)
+                SpringKeyframe(1.0, duration: 0.5, spring: .bouncy)
+            }
     }
 }
 
@@ -920,8 +945,8 @@ struct SalioOpening: View {
                             .float(64),
                             .float(sin(progress * .pi) * 0.85),
                             .float(1.8),
-                            // A stronger colour split than the cards' ripple, so the pulse reads as glass.
-                            .float(1.6)
+                            .float(1.6),
+                            .float(0)
                         ),
                         maxSampleOffset: CGSize(width: 20, height: 20),
                         isEnabled: progress > 0 && progress < 1
