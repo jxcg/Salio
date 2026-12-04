@@ -925,19 +925,24 @@ struct SalioOpening: View {
         let dots = Color(hex: dark ? 0x2A2C38 : 0xD6D8E2)
         let core = Color(hex: dark ? 0xE4E6FF : 0x2E2A78)
         TimelineView(.animation(paused: !animates || start == nil)) { timeline in
-            let progress = start.map { progress(at: timeline.date, from: $0) } ?? 0
-            // The variation stops changing once the ring is released, so the burst keeps its last look.
-            let waited = start.map { min(timeline.date, release(from: $0)).timeIntervalSince($0) } ?? 0
-            let (epoch, morph) = Self.variation(after: waited)
-            let shapes = AsciiReveal.Shape.allCases, count = Self.mixes.count
-            let shape = shapes[Self.pick(epoch, of: shapes.count, seed: seed)]
-            let previous = epoch > 0 ? shapes[Self.pick(epoch - 1, of: shapes.count, seed: seed)] : nil
-            let mix = Self.mixes[Self.pick(epoch, of: count, seed: ~seed)]
-            let mixBefore = epoch > 0 ? Self.mixes[Self.pick(epoch - 1, of: count, seed: ~seed)] : mix
-            let inks = zip(mixBefore, mix).map { before, after in
-                Color(hex: dark ? before.dark : before.light).mix(with: Color(hex: dark ? after.dark : after.light), by: morph)
-            }
             if animates {
+                let progress = start.map { progress(at: timeline.date, from: $0) } ?? 0
+                // The variation stops changing once the ring is released, so the burst keeps its last look.
+                let waited = start.map { min(timeline.date, release(from: $0)).timeIntervalSince($0) } ?? 0
+                let (epoch, morph) = Self.variation(after: waited)
+                let shapes = AsciiReveal.Shape.allCases, count = Self.mixes.count
+                let shape = shapes[Self.pick(epoch, of: shapes.count, seed: seed)]
+                let previous = morph < 1 ? shapes[Self.pick(epoch - 1, of: shapes.count, seed: seed)] : nil
+                let mix = Self.mixes[Self.pick(epoch, of: count, seed: ~seed)]
+                let mixBefore = morph < 1 ? Self.mixes[Self.pick(epoch - 1, of: count, seed: ~seed)] : nil
+                let inks = if let mixBefore {
+                    zip(mixBefore, mix).map { before, after in
+                        Color(hex: dark ? before.dark : before.light)
+                            .mix(with: Color(hex: dark ? after.dark : after.light), by: morph)
+                    }
+                } else {
+                    mix.map { Color(hex: dark ? $0.dark : $0.light) }
+                }
                 AsciiReveal(
                     progress: progress,
                     shape: shape,
